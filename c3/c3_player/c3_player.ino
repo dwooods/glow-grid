@@ -42,7 +42,10 @@
 //                                 (gap_ms: the longest the main loop went without running since the last INFO; fw 9)
 //   WIFI SET <ssid hex> <password hex, or -> for none>  -> OK wifi saved; joining. Stored in the chip's NVS, joined at every start (fw 9).
 //                                 gg_tool.py hex-encodes for you. 2.4 GHz networks only; the board is then http://glowgrid-<4 hex>.local (fw 23)
-//   WIFI STATUS                -> OK wifi=<state> ip=<address> rssi=<dBm> host=glowgrid-<4 hex>.local ssid=<name>   (never the password)
+//   WIFI STATUS                -> OK wifi=<state> ip=<address> rssi=<dBm> host=glowgrid-<4 hex>.local last_reason=<code> fail_events=<n> retries=<n> ssid=<name>   (never the password)
+//                                 last_reason: the Wi-Fi library's reason code for the latest failed or lost join (0 = none since power-up; 2 auth expired,
+//                                 15 handshake timeout, 200 beacon timeout, 201 no such network, 202 auth failed, 205 connection failed); fail_events counts
+//                                 them, retries counts the watchdog's fresh joins (fw 25)
 //   WIFI CLEAR                 -> OK wifi cleared
 //   WIFI SETUP                 -> OK setup mode ...: the board leaves its network and opens "GlowGrid-Setup-NNNN" for 5 minutes (fw 13). From
 //                                 fw 21 the network is WPA3 and its 8-digit password is shown on the panel, new every time (no WIFI KEY any more)
@@ -70,7 +73,7 @@
 #define BTN_NEXT 5
 #define BTN_OFF 7
 #define MAX_SPRITES 96           // the list lives in RAM; PUT refuses a new name once it is full (64 until fw 19; 37 examples ship)
-#define GG_FW_VERSION 24          // bump on every change pushed to the repo; INFO reports it
+#define GG_FW_VERSION 25          // bump on every change pushed to the repo; INFO reports it
 #define TMP_PATH "/upload.tmp"
 #define SETUP_SSID "GlowGrid-Setup"            // the network the board hosts in setup mode is "GlowGrid-Setup-NNNN" (random NNNN each time, fw 21)
 #define SETUP_KEY_LEN 8                        // digits shown on the panel; WPA needs at least 8 characters
@@ -78,11 +81,15 @@
 #define SETUP_TIMEOUT_MS 300000UL              // setup mode ends by itself after 5 minutes
 #define JOIN_WAIT_SAVE_MS 30000UL              // after new credentials are saved, this long before setup mode opens again
 #define SETUP_SAVE_CLOSE_MS 8000UL             // after Save the setup network stays up this long, so the page can show its countdown and the phone is not dropped mid-reply
+#define GG_WIFI_RETRY_MS_DEFAULT 60000UL       // a saved network that has not been joined for this long gets a fresh WiFi.begin (fw 25), then again every this long
 #define SETUP_HOLD_MS 5000UL                   // holding the On/off button this long opens setup mode
 // Whether setup mode may open by itself (no saved network at power-up, or a network just saved from the setup page did not join). Since
 // fw 18 a saved network that merely fails to join after a power-up (router still starting) no longer opens it: that would drop the board
 // off the network for 5 minutes after every power cut. The PC test stub overrides this so that only the tests that ask for it see it; on
 // the board it is always on. Asking for setup (POST /setup with the key, WIFI SETUP, the button hold) always works.
+#ifndef GG_WIFI_RETRY_MS
+#define GG_WIFI_RETRY_MS GG_WIFI_RETRY_MS_DEFAULT   // the PC test build overrides this with a shorter time
+#endif
 #ifndef GG_SETUP_AUTO_START
 #define GG_SETUP_AUTO_START() true
 #endif
@@ -566,6 +573,12 @@ const char* hostName() {
 WebServer server(80);
 Preferences prefs;
 bool serverUp = false, mdnsUp = false, wifiWasUp = false;
+// fw 25: the library's own auto-reconnect can stall after a drop and leave the board at "connecting" until a power cycle or a re-save. The
+// watchdog below starts a fresh join when a saved network has not been joined for GG_WIFI_RETRY_MS; the event handler keeps the reason.
+volatile int wifiLastReason = 0;               // set from the Wi-Fi event task: the latest disconnect reason code
+volatile uint32_t wifiFailEvents = 0;          // how many disconnect events since power-up
+uint32_t wifiRetries = 0, wifiDownSince = 0, wifiLastRetry = 0;
+bool wifiDownSeen = false;
 // Setup mode state (see "Setup mode" below).
 WebServer setupServer(80);
 DNSServer dnsServer;
@@ -574,6 +587,10 @@ bool setupRequested = false; uint32_t setupReqAt = 0;     // POST /setup or WIFI
 bool setupSavePending = false; uint32_t setupSaveAt = 0;  // credentials saved from the page: join a moment after the reply went out
 bool joinWatch = false; uint32_t joinWatchAt = 0, joinWatchMs = 0;   // a network just saved is joining; if it does not, setup opens again
 String setupScanText;                          // the last scan, served to the setup page without scanning again
+
+void staEvent(arduino_event_id_t ev, arduino_event_info_t info) {
+  if (ev == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) { wifiLastReason = (int)info.wifi_sta_disconnected.reason; wifiFailEvents++; }
+}
 
 void wifiBegin() {
   WiFi.mode(WIFI_STA);
@@ -584,6 +601,7 @@ void wifiBegin() {
 }
 
 void wifiLoad() {
+  WiFi.onEvent(staEvent);                        // fw 25: remember why a join failed or dropped
   prefs.begin("gg", true);
   wifiSsid = prefs.getString("ssid", "");
   wifiPass = prefs.getString("pass", "");
@@ -649,6 +667,7 @@ String wifiStore(const char* h1, const char* h2) {
 void wifiJoinNow(uint32_t watchMs) {
   wifiStop();
   wifiBegin();
+  wifiDownSeen = false;                          // the watchdog counts its time from here
   joinWatch = true; joinWatchAt = millis(); joinWatchMs = watchMs;
 }
 
@@ -665,7 +684,8 @@ String opWifi(const char* rest) {
   if (n >= 1 && s == "STATUS") {
     String ip = (wifiSsid.length() && WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : String("-");
     int rssi = (wifiSsid.length() && WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
-    return sfmt("OK wifi=%s ip=%s rssi=%d host=%s.local ssid=%s", wifiState().c_str(), ip.c_str(), rssi, hostName(), wifiSsid.c_str());
+    return sfmt("OK wifi=%s ip=%s rssi=%d host=%s.local last_reason=%d fail_events=%lu retries=%lu ssid=%s", wifiState().c_str(), ip.c_str(), rssi, hostName(),
+                wifiLastReason, (unsigned long)wifiFailEvents, (unsigned long)wifiRetries, wifiSsid.c_str());
   }
   if (n >= 1 && s == "SCAN") return wifiScanText();
   if (n >= 1 && s == "CLEAR") {
@@ -900,8 +920,14 @@ void httpBegin() {
 
 // Called every pass of loop(): starts the server and mDNS when the Wi-Fi comes up (again), serves requests while it is up.
 void wifiTick() {
-  if (setupOn || wifiSsid.length() == 0) return;
+  if (setupOn || wifiSsid.length() == 0) { wifiDownSeen = false; return; }
   bool up = (WiFi.status() == WL_CONNECTED);
+  if (up) wifiDownSeen = false;
+  else {                                         // watchdog (fw 25)
+    uint32_t t = millis();
+    if (!wifiDownSeen) { wifiDownSeen = true; wifiDownSince = t; wifiLastRetry = t; }
+    else if (t - wifiLastRetry >= GG_WIFI_RETRY_MS) { wifiLastRetry = t; wifiRetries++; WiFi.disconnect(); wifiBegin(); }
+  }
   if (up && !wifiWasUp) {
     WiFi.setSleep(false);                       // no modem sleep: steadier latency (the probe's setting)
     if (mdnsUp) MDNS.end();

@@ -1445,12 +1445,40 @@ class Board(unittest.TestCase):
         self.assertIn("begin Home Net password1", self.wifi_log())
         time.sleep(7.0)                                         # 350 s sped up: longer than the old trigger plus the whole setup window
         self.assertNotIn("softap", self.wifi_log(), "a saved network that will not join does not open setup by itself")
-        self.assertEqual(self.log_count("begin Home Net password1"), 1, "and the board does not leave and rejoin either")
+        # fw 25: it does start a fresh join every 60 s (3 to 5 here), but never leaves the network for setup
+        self.assertGreaterEqual(self.log_count("begin Home Net password1"), 3, "the watchdog starts a fresh join now and then")
+        self.assertIn("retries=", board.wifi_status())
         self.assertEqual(board.simple("INFO").count("wifi=connecting"), 1, "still saved, still trying")
         # new credentials that do not join (this board never joins here): setup opens again after 30 s
         board.wifi_set("Wrong Net", "password2")
         self.wait_for(lambda: self.log_count("softap GlowGrid-Setup") == 1, "setup after a network that does not join", timeout=6)
         self.assertIn("wifi=setup", board.simple("INFO"))
+
+    def test_a_saved_network_that_never_joins_gets_fresh_joins_and_the_reason_is_kept(self):
+        """fw 25: the library's auto-reconnect can stall, so after 60 s without a join the board starts a fresh one, every 60 s (time sped up
+        50x here). WIFI STATUS keeps the library's last reason code, how many failure events came, and how many fresh joins the watchdog did."""
+        self.extra_env = {"GG_TIME_SCALE": "50", "GG_WIFI_FAIL_REASON": "201"}
+        self.start()
+        self.assertIn("last_reason=0 fail_events=0 retries=0 ssid=", self.board.wifi_status())
+        self.board.wifi_set("Home Net", "password1")
+        st = self.wait_for(lambda: "retries=2" in self.board.wifi_status() and self.board.wifi_status(), "two fresh joins", timeout=8)
+        self.assertIn("wifi=connecting", st)
+        self.assertIn("last_reason=201", st)
+        self.assertRegex(st, r"fail_events=([3-9]|\d\d+) ")
+        self.assertTrue(st.endswith("ssid=Home Net"), "the name stays last: it may hold spaces")
+        self.assertNotIn("password1", st)
+        self.assertGreaterEqual(self.log_count("disconnect"), 2)
+        self.assertNotIn("softap", self.wifi_log())
+
+    def test_a_board_that_joins_reports_no_failures_and_no_fresh_joins(self):
+        self.extra_env = {"GG_TIME_SCALE": "50"}
+        self.start(wifi=True)
+        self.board.wifi_set("Home Net", "password1")
+        st = self.wait_for(lambda: "wifi=connected" in self.board.wifi_status() and self.board.wifi_status(), "joining")
+        self.assertIn("last_reason=0 fail_events=0 retries=0 ssid=Home Net", st)
+        time.sleep(2.5)                                         # 125 s sped up: a connected board is left alone
+        self.assertEqual(self.log_count("begin Home Net password1"), 1)
+        self.assertIn("retries=0", self.board.wifi_status())
 
     def test_nothing_opens_setup_without_the_test_switch(self):
         """The other tests rely on this: with the stub's switch off, a board with no network or one that never joins stays as before."""
