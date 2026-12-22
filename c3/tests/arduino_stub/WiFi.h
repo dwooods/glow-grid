@@ -10,8 +10,8 @@
 #define WIFI_AUTH_WPA2_PSK 3
 #define WIFI_AUTH_WPA3_PSK 6
 enum wl_status_t { WL_IDLE_STATUS = 0, WL_NO_SSID_AVAIL = 1, WL_CONNECTED = 3, WL_DISCONNECTED = 6 };
-enum arduino_event_id_t { ARDUINO_EVENT_WIFI_AP_STACONNECTED = 1, ARDUINO_EVENT_WIFI_AP_STADISCONNECTED = 2 };
-struct arduino_event_info_t { struct { int reason; } wifi_ap_stadisconnected; };
+enum arduino_event_id_t { ARDUINO_EVENT_WIFI_AP_STACONNECTED = 1, ARDUINO_EVENT_WIFI_AP_STADISCONNECTED = 2, ARDUINO_EVENT_WIFI_STA_DISCONNECTED = 3 };
+struct arduino_event_info_t { struct { int reason; } wifi_ap_stadisconnected; struct { int reason; } wifi_sta_disconnected; };
 // getEfuseMac(): MAC 1a:2b:3c:4d:5e:6f, first byte in the lowest byte as on the chip, so the board is named glowgrid-5e6f in the tests.
 struct EspStub { unsigned getFreeHeap() { return 123456; } uint64_t getEfuseMac() { return 0x6F5E4D3C2B1AULL; } };
 static EspStub ESP;
@@ -44,7 +44,11 @@ class WiFiStub {
   void scanDelete() { nHits = 0; }
   bool setHostname(const char* h) { log("hostname", h); return true; }
   void setAutoReconnect(bool) {}
-  void onEvent(void (*)(arduino_event_id_t, arduino_event_info_t)) {}
+  // onEvent keeps the handlers (setup mode adds one more each time it opens). With $GG_WIFI_FAIL_REASON=<code> every begin() that does not
+  // join (no $GG_WIFI_SIM) reports a station-disconnect event with that reason, as the real library does for a failed or lost join.
+  typedef void (*Handler)(arduino_event_id_t, arduino_event_info_t);
+  Handler handlers[8]; int nHandlers = 0;
+  void onEvent(Handler h) { if (nHandlers < 8) handlers[nHandlers++] = h; }
   // Access point: only logged ("softap <ssid>", "softap off") so the tests can see setup mode start and end.
   // The password and the security mode go to the log too ("softap <ssid> <password> wpa3", or "(open)"), so the tests can check the setup network.
   bool softAP(const char* ssid, const char* pass = NULL, int = 1, int = 0, int = 4, bool = false, int auth = WIFI_AUTH_WPA2_PSK) {
@@ -54,7 +58,11 @@ class WiFiStub {
   IPAddress softAPIP() { return IPAddress(); }
   bool setTxPower(int) { return true; }
   bool setSleep(bool s) { log("sleep", s ? "on" : "off"); return true; }
-  int begin(const char* ssid, const char* pass = NULL) { began = true; log("begin", ssid, pass ? pass : "(open)"); return 0; }
+  int begin(const char* ssid, const char* pass = NULL) {
+    began = true; log("begin", ssid, pass ? pass : "(open)");
+    const char* r = getenv("GG_WIFI_FAIL_REASON");
+    if (r && !getenv("GG_WIFI_SIM")) { arduino_event_info_t info; info.wifi_sta_disconnected.reason = atoi(r); for (int i = 0; i < nHandlers; i++) handlers[i](ARDUINO_EVENT_WIFI_STA_DISCONNECTED, info); }
+    return 0; }
   bool disconnect(bool = false, bool = false) { if (began) log("disconnect"); began = false; return true; }
   wl_status_t status() { return (began && getenv("GG_WIFI_SIM")) ? WL_CONNECTED : WL_DISCONNECTED; }
   IPAddress localIP() { return IPAddress(); }
